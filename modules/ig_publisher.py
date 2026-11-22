@@ -12,7 +12,9 @@ def _url(path: str) -> str:
     return f"{config.IG_API_BASE}/{path.lstrip('/')}"
 
 
-TRANSIENT_RETRY_DELAYS = [5, 15, 30]  # 合計 50秒、最大 4 回試行
+TRANSIENT_RETRY_DELAYS = [10, 30, 60, 120]  # 合計 220秒、最大 5 回試行
+# Meta "Media fetch timeout" 系サブコード: is_transient=false でも実運用上retryで通る
+MEDIA_FETCH_SUBCODES = {2207003, 2207020, 2207026, 2207052}
 
 
 def _is_transient_error(response: requests.Response) -> bool:
@@ -21,6 +23,9 @@ def _is_transient_error(response: requests.Response) -> bool:
     - HTTP 5xx: サーバ側一時障害
     - body.error.is_transient=true: Meta 自身が明示
     - code 2 (unexpected error): 典型的な過負荷リトライ対象
+    - error_subcode が MEDIA_FETCH_SUBCODES のいずれか: IG側の画像取得タイムアウト。
+      Metaは is_transient=false と返すが、実運用ではCloudinary cold cacheやIG側の
+      一時的な過負荷が原因でretryで通ることが大半なので、こちらで強制的にretry対象扱い。
     """
     if 500 <= response.status_code < 600:
         return True
@@ -30,9 +35,44 @@ def _is_transient_error(response: requests.Response) -> bool:
             return True
         if err.get("code") in (1, 2):  # API Unknown / Service Temporarily Unavailable
             return True
+        if err.get("error_subcode") in MEDIA_FETCH_SUBCODES:
+            return True
     except Exception:  # noqa: BLE001
         pass
     return False
+
+
+def _apply_cloudinary_transform(url: str, is_video: bool) -> str:
+    """Cloudinary URLに軽量化transformationを挿入。IG側のdownload時間を短縮。
+
+    - 動画: REELSは仕様厳しいので触らない
+    - 画像: /image/upload/ の直後に q_auto,f_auto,w_1080/ を挿入（既に変換済みならスキップ）
+    """
+    if is_video:
+        return url
+    marker = "/image/upload/"
+    idx = url.find(marker)
+    if idx == -1:
+        return url  # not a Cloudinary image URL
+    insert_pos = idx + len(marker)
+    after = url[insert_pos:]
+    if after.startswith(("q_", "f_", "w_", "c_", "h_", "l_")):
+        return url  # already has transformations
+    return url[:insert_pos] + "q_auto,f_auto,w_1080/" + after
+
+
+def _prewarm_url(url: str, timeout: int = 30) -> None:
+    """IG呼び出し前にCloudinary側のcacheを温める。失敗しても握り潰し。"""
+    try:
+        r = requests.get(url, timeout=timeout, stream=True)
+        for chunk in r.iter_content(chunk_size=65536):
+            if chunk:
+                break
+        r.close()
+        if not r.ok:
+            print(f"  [prewarm] non-ok {r.status_code} for {url[:80]}...")
+    except Exception as e:  # noqa: BLE001
+        print(f"  [prewarm] skipped: {e}")
 
 
 def _post_with_retry(endpoint: str, data: dict, timeout: int = 60) -> requests.Response:
@@ -62,11 +102,14 @@ def create_container(
 ) -> str:
     """コンテナを作成して creation_id を返す。"""
     endpoint = _url(f"{config.IG_USER_ID}/media")
+    is_video = media_type == "VIDEO"
+    public_url = _apply_cloudinary_transform(public_url, is_video)
+    _prewarm_url(public_url)
     data: dict = {
         "caption": caption,
         "access_token": config.META_ACCESS_TOKEN,
     }
-    if media_type == "VIDEO":
+    if is_video:
         data["media_type"] = "REELS"
         data["video_url"] = public_url
         data["share_to_feed"] = "true"
@@ -90,6 +133,8 @@ def create_container(
 def create_carousel_item(public_url: str, is_video: bool = False) -> str:
     """カルーセル子要素のコンテナを作成し creation_id を返す。"""
     endpoint = _url(f"{config.IG_USER_ID}/media")
+    public_url = _apply_cloudinary_transform(public_url, is_video)
+    _prewarm_url(public_url)
     data: dict = {
         "is_carousel_item": "true",
         "access_token": config.META_ACCESS_TOKEN,
@@ -99,7 +144,7 @@ def create_carousel_item(public_url: str, is_video: bool = False) -> str:
         data["video_url"] = public_url
     else:
         data["image_url"] = public_url
-    r = requests.post(endpoint, data=data, timeout=60)
+    r = _post_with_retry(endpoint, data)
     if not r.ok:
         raise RuntimeError(f"create_carousel_item failed: {r.status_code} {r.text}")
     return r.json()["id"]
